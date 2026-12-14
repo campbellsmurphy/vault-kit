@@ -9,8 +9,8 @@ Three separate mechanisms send vault content to Anthropic's API:
 
 1. **The slash commands.** `/process-inbox`, `/lint-wiki` and `/ingest-url` read
    across folders by design. A lint pass reads most of the vault.
-2. **The consult guard hook.** It runs on **every prompt**, walks the vault,
-   ranks files against your prompt, and injects the top matches into the model's
+2. **The consult guard hook.** It runs on **every prompt**, searches an index
+   of the vault, ranks files against your prompt, and injects the top matches into the model's
    context. You do not invoke it and you are not asked first. That is the point
    of it, and it is also the largest exposure in this setup.
 3. **Ordinary agent reads.** Any session where the model opens a file.
@@ -67,7 +67,7 @@ identifying detail goes to `99-restricted/`.
 
 **It does:**
 
-- Sit outside the consult guard hook's walk, so nothing in it is surfaced
+- Sit outside the consult guard hook's index, so nothing in it is surfaced
   automatically as a candidate file.
 - Sit outside git, so it is not in the local snapshot repo.
 - Sit outside the lint scanner's scope, so it is never reported on.

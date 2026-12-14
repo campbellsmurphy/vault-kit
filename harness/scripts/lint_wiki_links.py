@@ -4,7 +4,7 @@ from collections import defaultdict
 
 # Bump on any change to scan scope, exclusions, or orphan/stub logic so report
 # counts stay comparable run-to-run (a bumped version flags a non-comparable baseline).
-VERSION = "2026-07-26.1"
+VERSION = "2026-12-14.1"
 
 # Vault root: argv[1] if given, else the path recorded by install.sh.
 _cfg = os.path.expanduser("~/.claude/vault-path")
@@ -28,6 +28,9 @@ def in_data_namespace(rel):
 README_ALLOW = {"note-name", "concept", "link", "name"}
 AUTOMEM_RE = re.compile(r'^(\.\./)+(user|feedback|project|reference)_[a-z_]+$')
 
+# A per-folder CLAUDE.md loads by location, never by link.
+ENTRY_BASENAMES = {"CLAUDE.md"}
+
 # Collect all md files
 all_files = []  # relative paths from VAULT
 for d in SCAN_DIRS:
@@ -38,6 +41,10 @@ for d in SCAN_DIRS:
                 full = os.path.join(root, f)
                 rel = os.path.relpath(full, VAULT)
                 all_files.append(rel)
+# Vault-root pages (log.md, README.md, ...) are scanned for link validity; they are
+# entry points, so never orphans or stubs.
+ROOT_FILES = sorted(f for f in os.listdir(VAULT) if f.endswith(".md") and os.path.isfile(os.path.join(VAULT, f)))
+all_files.extend(ROOT_FILES)
 
 # Whole-vault resolution index (links may point into daily/ etc.).
 all_any = set()       # every file relpath (any ext) anywhere in vault
@@ -53,6 +60,14 @@ for root, dirs, files in os.walk(VAULT):
         suffix_index.add(rp)
         if rp.endswith(".md"):
             suffix_index.add(rp[:-3])
+    # Symlinked dirs (e.g. a folder kept outside a synced vault) still resolve as link targets.
+    for x in dirs:
+        if os.path.islink(os.path.join(root, x)):
+            for lroot, _, lfiles in os.walk(os.path.join(root, x), followlinks=True):
+                for f in lfiles:
+                    if f.endswith(".md"):
+                        rp = os.path.relpath(os.path.join(lroot, f), VAULT)
+                        all_any.add(rp); basename_any[f].append(rp); suffix_index.add(rp); suffix_index.add(rp[:-3])
 
 def suffix_match(target):
     """Obsidian path-suffix match: any file whose path ends with target (with/without .md)."""
@@ -224,7 +239,8 @@ for rel in all_files:
                     broken.append((rel, lineno, target, "rename/create/remove"))
 
 # Orphans: files with zero inbound (data namespaces exempt)
-orphans = [rel for rel in all_files if rel[:-3] not in inbound and not in_data_namespace(rel)]
+orphans = [rel for rel in all_files if rel[:-3] not in inbound and not in_data_namespace(rel) and rel not in ROOT_FILES
+           and os.path.basename(rel) not in ENTRY_BASENAMES]
 
 # Stubs: under 3 sentences, no Sources: block. Count sentences in body (strip frontmatter, headings, code).
 def is_stub(rel):
@@ -234,6 +250,10 @@ def is_stub(rel):
             raw = fh.read()
     except: return False
     if re.search(r'(?im)^sources?\s*:', raw) or re.search(r'(?i)Sources:', raw):
+        return False
+    # A folder index is a hub: its job is to point at pages, not carry prose. Exempt an
+    # index.md with at least one outbound wikilink; one with none still flags.
+    if os.path.basename(rel) == "index.md" and re.search(r'\[\[[^\]]+\]\]', raw):
         return False
     body = raw
     # strip frontmatter
@@ -260,7 +280,7 @@ def is_stub(rel):
     wordcount = len(joined.split())
     return len(sentences) < 3 and wordcount < 60
 
-stubs = [rel for rel in all_files if not in_data_namespace(rel) and is_stub(rel)]
+stubs = [rel for rel in all_files if not in_data_namespace(rel) and rel not in ROOT_FILES and is_stub(rel)]
 
 out = {
     "scanner_version": VERSION,

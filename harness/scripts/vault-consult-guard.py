@@ -18,11 +18,12 @@ what makes the setup work.
 Design notes:
   * Fail-open. Any error means emit just the directive (or nothing) and exit 0.
     It NEVER exits 2, so it can never erase or block a prompt.
-  * Pure stdlib, search done in-process (os.walk + re). It does NOT shell out
-    to `rg`: Claude Code exposes `rg` only as a shell function dispatching to
-    ripgrep inside the claude binary, so there is no `rg` binary on PATH for
-    subprocess to find. A pure-Python walk is portable and fast (~0.1s over
-    ~1000 markdown files) and avoids grep-flavour differences.
+  * Pure stdlib. Candidates come from a SQLite FTS5 index of every vault
+    note, kept outside the vault at INDEX and ranked by BM25 (file name and
+    title weigh more than body). A prompt only queries it (tens of ms). When
+    the index is older than REFRESH_AFTER, the hook starts `--refresh` in the
+    background, which re-reads only changed notes. An in-hook walk of the
+    vault on every prompt stops scaling somewhere past a few thousand notes.
   * RESTRICTED_DIR is never walked. See CONFIDENTIALITY.md for what that does
     and, importantly, what it does not do.
 
@@ -33,6 +34,9 @@ import sys
 import os
 import json
 import re
+import signal
+import sqlite3
+import subprocess
 import time
 
 VAULT = ""
@@ -44,7 +48,10 @@ except Exception:
 
 MAX_FILES = 8
 FRESH_DAYS = 14            # no vault writes in this long means it may have moved
-TIME_BUDGET = 4.0          # seconds; hard stop for the walk
+INDEX = os.path.expanduser("~/.claude/state/vault-index.sqlite")
+REFRESH_AFTER = 600        # seconds
+LOCK_STALE = 900           # seconds; a refresh lock this old was abandoned
+SF_DATALESS = 0x40000000   # st_flags bit: a cloud-evicted file a read would download
 MAX_FILE_BYTES = 300_000   # skip anything larger than a normal note
 RESTRICTED_DIR = "99-restricted"
 SKIP_DIRS = {".git", ".obsidian", ".trash", "node_modules", RESTRICTED_DIR}
@@ -76,7 +83,9 @@ STOP = set((
 
 
 def salient_terms(prompt):
-    words = re.findall(r"[A-Za-z][A-Za-z0-9'\-]{2,}", prompt or "")
+    # A capital that only starts a sentence ("Read my notes") is not a name.
+    prompt = re.sub(r"(^|[.!?]\s+)([A-Z])", lambda m: m.group(1) + m.group(2).lower(), prompt or "")
+    words = re.findall(r"[A-Za-z][A-Za-z0-9'\-]{2,}", prompt)
     seen, terms = set(), []
     for w in words:
         lw = w.lower()
@@ -96,83 +105,118 @@ def _weight(term):
     return (3, True) if strong else (1, False)
 
 
-def search(terms):
-    if not terms or not VAULT or not os.path.isdir(VAULT):
-        return []
-    compiled = []
-    for t in terms:
-        try:
-            # Word-boundary match so "Rust" does not hit "trust"/"crust" and
-            # "list" does not hit "listen"/"enlist".
-            rx = re.compile(r"\b" + re.escape(t) + r"\b", re.IGNORECASE)
-        except re.error:
-            continue
-        w, strong = _weight(t)
-        compiled.append((rx, w, strong))
-    if not compiled:
-        return []
+def _title(text, fn):
+    m = re.search(r"^#\s+(.+)$", text, re.M)
+    return m.group(1).strip() if m else fn[:-3]
 
-    deadline = time.time() + TIME_BUDGET
-    n = len(compiled)
-    df = [0] * n                 # document frequency per term
-    records = []                 # (rel, matched_indices, archived)
-    scanned = 0
-    stop = False
-    for root, dirs, files in os.walk(VAULT):
-        if stop:
-            break
-        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
-        for fn in files:
-            if not fn.endswith(".md"):
-                continue
-            if time.time() > deadline:
-                stop = True
-                break
-            fp = os.path.join(root, fn)
-            try:
-                if os.path.getsize(fp) > MAX_FILE_BYTES:
+
+def refresh_index(vault=VAULT, index=INDEX):
+    os.makedirs(os.path.dirname(index), exist_ok=True)
+    lock = index + ".lock"
+    try:
+        if time.time() - os.path.getmtime(lock) > LOCK_STALE:
+            os.remove(lock)
+    except OSError:
+        pass
+    try:
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        return
+    # A read stuck on iCloud must end before its lock goes stale, or stuck refreshes pile up.
+    signal.alarm(LOCK_STALE - 60)
+    try:
+        db = sqlite3.connect(index, timeout=30)
+        db.execute("PRAGMA journal_mode=WAL")
+        # Contentless: the index holds no copy of the notes, which halves its size.
+        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(name, title, body, content='', "
+                   "contentless_delete=1, tokenize='unicode61 remove_diacritics 2')")
+        db.execute("CREATE TABLE IF NOT EXISTS files(rid INTEGER PRIMARY KEY, path TEXT UNIQUE, mtime REAL)")
+        db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v REAL)")
+        known = {p: (m, r) for r, p, m in db.execute("SELECT rid, path, mtime FROM files")}
+        seen = set()
+        for root, dirs, files in os.walk(vault):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS]
+            for fn in files:
+                if not fn.endswith(".md"):
                     continue
-                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
-                    text = f.read()
-            except Exception:
-                continue
-            scanned += 1
-            matched = tuple(i for i, (rx, _, _) in enumerate(compiled) if rx.search(text))
-            if not matched:
-                continue
-            for i in matched:
-                df[i] += 1
-            rel = os.path.relpath(fp, VAULT)
-            records.append((rel, matched, rel.startswith("04-archive/")))
+                fp = os.path.join(root, fn)
+                rel = os.path.relpath(fp, vault)
+                try:
+                    st = os.stat(fp)
+                    if st.st_size > MAX_FILE_BYTES:
+                        continue
+                    seen.add(rel)
+                    old = known.get(rel)
+                    if (old and old[0] == st.st_mtime) or st.st_flags & SF_DATALESS:
+                        continue
+                    with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                        text = f.read()
+                except OSError:
+                    continue
+                if old:
+                    rid = old[1]
+                    db.execute("DELETE FROM docs WHERE rowid = ?", (rid,))
+                    db.execute("UPDATE files SET mtime = ? WHERE rid = ?", (st.st_mtime, rid))
+                else:
+                    rid = db.execute("INSERT INTO files(path, mtime) VALUES (?, ?)", (rel, st.st_mtime)).lastrowid
+                db.execute("INSERT INTO docs(rowid, name, title, body) VALUES (?, ?, ?, ?)",
+                           (rid, fn[:-3], _title(text, fn), text))
+        for rel in set(known) - seen:
+            db.execute("DELETE FROM docs WHERE rowid = ?", (known[rel][1],))
+            db.execute("DELETE FROM files WHERE rid = ?", (known[rel][1],))
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('built_at', ?)", (time.time(),))
+        db.commit()
+        db.close()
+    finally:
+        signal.alarm(0)
+        os.remove(lock)
 
-    if scanned == 0:
+
+def index_age(index=INDEX):
+    try:
+        db = sqlite3.connect(f"file:{index}?mode=ro", uri=True, timeout=0.5)
+        try:
+            return time.time() - db.execute("SELECT v FROM meta WHERE k = 'built_at'").fetchone()[0]
+        finally:
+            db.close()
+    except Exception:
+        return float("inf")
+
+
+def search(terms, index=INDEX):
+    if not terms or not os.path.exists(index):
         return []
-    # Drop terms appearing in too large a share of the vault: for this corpus
-    # they behave like stopwords and only add noise (IDF-style pruning). Rare
-    # proper nouns (names, client codes) survive and carry the ranking.
-    common_cap = max(8, int(0.25 * scanned))
-    meaningful = {i for i in range(n) if 0 < df[i] <= common_cap}
-    if not meaningful:
-        return []
-
-    scored = []
-    for rel, matched, archived in records:
-        mm = [i for i in matched if i in meaningful]
-        if not mm:
-            continue
-        distinct = len(mm)
-        has_strong = any(compiled[i][2] for i in mm)
-        # Keep only clear signal: a strong/specific term (name, code, long
-        # word), or, for generic-only matches, 3+ distinct terms co-occurring.
-        if not has_strong and distinct < 3:
-            continue
-        score = sum(compiled[i][1] for i in mm)
-        if archived:
-            score -= 1  # de-prioritise archived material
-        scored.append((score, distinct, -len(rel), rel))
-
-    scored.sort(reverse=True)
-    return [rel for _, _, _, rel in scored[:MAX_FILES]]
+    db = sqlite3.connect(f"file:{index}?mode=ro", uri=True, timeout=0.5)
+    try:
+        n = db.execute("SELECT count(*) FROM files").fetchone()[0]
+        # Drop terms in about two thirds of the vault: there they behave like
+        # stopwords. Rare proper nouns (names, client codes) carry the ranking.
+        common_cap = max(8, int(0.65 * n))
+        kept = []
+        for t in terms:
+            q = '"' + t.replace('"', "") + '"'
+            df = db.execute("SELECT count(*) FROM docs WHERE docs MATCH ?", (q,)).fetchone()[0]
+            if 0 < df <= common_cap:
+                kept.append((q, _weight(t)[1]))
+        # Keep only clear signal: a strong term, or at least 3 generic terms.
+        if not kept or (not any(s for _, s in kept) and len(kept) < 3):
+            return []
+        # FTS5 bm25 sums column weights before length normalisation, so a long
+        # note named for the query still loses to short notes that mention it.
+        # Notes whose file name or title hold a strong term go first.
+        sql = ("SELECT f.path FROM docs JOIN files f ON f.rid = docs.rowid WHERE docs MATCH ? "
+               "ORDER BY bm25(docs, 8.0, 4.0, 1.0) * "
+               "(CASE WHEN f.path LIKE '04-archive/%' THEN 0.8 ELSE 1.0 END) LIMIT ?")
+        strong = [q for q, s in kept if s]
+        hits = []
+        if strong:
+            hits = [r[0] for r in db.execute(sql, ("{name title} : (" + " OR ".join(strong) + ")", MAX_FILES // 2))]
+        for (path,) in db.execute(sql, (" OR ".join(q for q, _ in kept), MAX_FILES * 2)):
+            if path not in hits:
+                hits.append(path)
+        return hits[:MAX_FILES]
+    finally:
+        db.close()
 
 
 def vault_health():
@@ -236,6 +280,13 @@ def main():
     if state != "ok":
         context = health_warning(state) + "\n\n" + context
     try:
+        if VAULT and index_age() > REFRESH_AFTER:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "--refresh"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass
+    try:
         hits = search(salient_terms(prompt))
     except Exception:
         hits = []
@@ -255,6 +306,10 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--refresh"]:
+        if VAULT and os.path.isdir(VAULT):
+            refresh_index()
+        sys.exit(0)
     try:
         main()
     except Exception:

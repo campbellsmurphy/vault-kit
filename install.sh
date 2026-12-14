@@ -44,6 +44,8 @@ chmod +x "$HOME"/.claude/scripts/vault-consult-guard.py \
          "$HOME"/.claude/scripts/lint_wiki_links.py \
          "$HOME"/.claude/scripts/vault_git_backup.sh
 echo "installed hooks and scripts into ~/.claude/scripts/"
+python3 "$HOME/.claude/scripts/vault-consult-guard.py" --refresh
+echo "built the vault search index (~/.claude/state/vault-index.sqlite)"
 
 # 4. Global CLAUDE.md ---------------------------------------------------------
 if [ -f "$HOME/.claude/CLAUDE.md" ]; then

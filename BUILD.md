@@ -115,11 +115,12 @@ matters: each step depends on the one before.
 
 Extracts salient terms from the prompt (capitalised and long or digit bearing
 terms rank first, because names, client codes and project identifiers are what
-actually discriminate), walks the vault's markdown, and scores files.
+actually discriminate), queries a SQLite FTS5 index of the vault, and ranks
+files by BM25 with file name and title weighted above body text.
 
 Two ideas do the work:
 
-- **IDF style pruning.** A term appearing in more than a quarter of the vault
+- **IDF style pruning.** A term appearing in more than two thirds of the vault
   behaves like a stopword for this corpus and is dropped, no matter what the
   generic stopword list says. This is what stops every prompt surfacing the same
   eight files.
@@ -127,8 +128,17 @@ Two ideas do the work:
   least three distinct terms together. Without this the tail is noise, and a
   noisy candidate list trains the reader to ignore the list.
 
-Bounded by a 4 second walk budget and a 300 KB per file cap. `99-restricted/`
-and dotfolders are never walked.
+The index lives at `~/.claude/state/vault-index.sqlite`, outside the vault. It
+is contentless: it holds search terms and paths, not a copy of the notes. A
+prompt only reads it, in tens of milliseconds. When the index is more than ten
+minutes old the hook starts `vault-consult-guard.py --refresh` in the
+background, which re-reads only notes whose mtime changed. The earlier design
+walked the whole vault inside the hook on every prompt; past a few thousand
+notes it hit its time budget and only ever ranked the folders it reached first.
+
+Files over 300 KB are skipped, and so are cloud-evicted placeholders, since
+reading one would force a download. `99-restricted/` and dotfolders are never
+indexed. `install.sh` builds the first index; after that it maintains itself.
 
 ### link-guard.py (Stop)
 
@@ -183,7 +193,7 @@ and is not yours to relitigate, but it changes what you build:
 - Filing operations apply the aliasing convention by default, at file time.
   Redaction happens in `/process-inbox`, because that is where unredacted
   captures first get touched.
-- `99-restricted/` is excluded from the hook walk, from git and from the lint
+- `99-restricted/` is excluded from the hook index, from git and from the lint
   scanner. It is a policy marker, not a control, and the docs say so plainly in
   three places. Do not "improve" them into implying it is a control.
 - The backup script is local only and has no remote. Do not add one.

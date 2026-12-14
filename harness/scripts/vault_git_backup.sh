@@ -48,7 +48,7 @@ fi
 if "${GIT[@]}" diff --cached --quiet; then
     echo "$(date +%FT%T) no changes since last snapshot"
 elif "${GIT[@]}" -c commit.gpgsign=false commit -q -m "auto: nightly snapshot $(date +%F)"; then
-    echo "$(date +%FT%T) committed $("${GIT[@]}" rev-parse --short HEAD)"
+    echo "$(date +%FT%T) committed $("${GIT[@]}" rev-parse --short HEAD) ($("${GIT[@]}" diff-tree --root --no-commit-id --name-only -r HEAD | wc -l | tr -d ' ') files)"
 else
     echo "$(date +%FT%T) ERROR: git commit failed"
 fi
